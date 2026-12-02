@@ -29,6 +29,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/eclipse/paho.golang/internal/basictestserver"
 	"github.com/eclipse/paho.golang/internal/testserver"
 	"github.com/eclipse/paho.golang/packets"
 	paholog "github.com/eclipse/paho.golang/paho/log"
@@ -248,6 +249,77 @@ func TestOnConnectionDownAbortShutsDown(t *testing.T) {
 	})
 }
 
+// TestOnConnectionDownWithErrorSessionTakenOver confirms that OnConnectionDownWithError is called,
+// with the appropriate error, when a DISCONNECT packet is received.
+func TestOnConnectionDownWithErrorSessionTakenOver(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		server := basictestserver.New(paholog.NewTestLogger(t, "server:"))
+		server.SetResponse(packets.CONNACK, &packets.Connack{})
+		go server.Run()
+		defer server.Stop()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		notificationStarted := make(chan struct{})
+		releaseNotification := make(chan struct{})
+		defer close(releaseNotification)
+
+		serverURL, _ := url.Parse(dummyURL)
+		attempts, decisions := 0, 0
+		cm, err := NewConnection(ctx, ClientConfig{
+			ServerUrls:       []*url.URL{serverURL},
+			ReconnectBackoff: NewConstantBackoff(time.Millisecond),
+			AttemptConnection: func(context.Context, ClientConfig, *url.URL) (net.Conn, error) {
+				attempts++
+				if attempts > 1 {
+					return nil, errors.New("unexpected reconnect after takeover")
+				}
+				return server.ClientConn(), nil
+			},
+			OnConnectionDown: func() bool {
+				t.Error("legacy callback called alongside OnConnectionDownWithError")
+				return false
+			},
+			OnConnectionDownWithError: func(err error) bool {
+				decisions++
+				d, ok := errors.AsType[*DisconnectError](err)
+				return !ok || d.ReasonCode != packets.DisconnectSessionTakenOver
+			},
+			ClientConfig: paho.ClientConfig{
+				OnServerDisconnect: func(*paho.Disconnect) {
+					close(notificationStarted)
+					<-releaseNotification
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		if err := cm.AwaitConnection(deadline); err != nil {
+			t.Fatal(err)
+		}
+		if err := server.SendPacket(&packets.Disconnect{ReasonCode: packets.DisconnectSessionTakenOver}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-notificationStarted:
+		case <-deadline.Done():
+			t.Fatal("server disconnect notification did not start")
+		}
+		select {
+		case <-cm.Done():
+		case <-deadline.Done():
+			t.Fatal("manager did not stop while the server disconnect notification was blocked")
+		}
+		if attempts != 1 || decisions != 1 {
+			t.Fatalf("got %d connection attempts and %d reconnect decisions, want one each", attempts, decisions)
+		}
+	})
+}
+
 // TestReconnect confirms that the connection is automatically re-established when lost
 func TestReconnect(t *testing.T) {
 	t.Parallel()
@@ -266,7 +338,7 @@ func TestReconnect(t *testing.T) {
 		tsConnUpChan := make(chan tsConnUpMsg, 1) // Message will be sent when test server connection is up (buffered so we can detect unexpected attempts)
 		pahoConnUpChan := make(chan struct{}, 1)  // When autopaho reports connection is up write to channel will occur
 
-		atCount := 0
+		atCount, connectionDownCalls := 0, 0
 
 		// If we don't set the pinger, paho will recreate it each time; to confirm issue #277 does not reoccur we set it
 		pinger := paho.NewDefaultPinger()
@@ -290,6 +362,13 @@ func TestReconnect(t *testing.T) {
 					cancel()
 				}
 				return conn, err
+			},
+			OnConnectionDownWithError: func(err error) bool {
+				connectionDownCalls++
+				if _, ok := errors.AsType[*DisconnectError](err); err == nil || ok {
+					t.Errorf("expected a transport error, got %v", err)
+				}
+				return true
 			},
 			OnConnectionUp: func(*ConnectionManager, *paho.Connack) { pahoConnUpChan <- struct{}{} },
 			Debug:          logger,
@@ -360,6 +439,9 @@ func TestReconnect(t *testing.T) {
 		case <-cm.Done():
 		case <-time.After(shortDelay):
 			t.Fatal("timeout awaiting connection manager shutdown")
+		}
+		if connectionDownCalls != 1 {
+			t.Fatalf("got %d reconnect decisions, want one for the dropped connection", connectionDownCalls)
 		}
 	})
 }
