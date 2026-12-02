@@ -108,6 +108,22 @@ func main() {
 
 See the [other examples](https://github.com/eclipse/paho.golang/tree/master/autopaho/examples) for further information on usage.
 
+## Reconnection
+
+AutoPaho normally reconnects when an established connection drops. To control this behaviour set 
+`OnConnectionDownWithError` in `autopaho.ClientConfig`. The following example detects session takeover and stops
+reconnection attempts if the broker signals this:
+
+```go
+cfg.OnConnectionDownWithError = func(err error) bool {
+	d, ok := errors.AsType[*autopaho.DisconnectError](err)
+	return !ok || d.ReasonCode != packets.DisconnectSessionTakenOver
+}
+```
+
+The callback receives the first error AutoPaho observes. When configured, this callback takes precedence over 
+`OnConnectionDown`. It runs before the next connection attempt and must return promptly.
+
 ## QOS 1 & 2
 
 QOS 1 & 2 provide assurances that messages will be delivered. To implement this a [session state](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901230)

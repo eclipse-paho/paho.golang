@@ -53,11 +53,11 @@ func (e *errorHandler) onClientError(err error) {
 	}
 }
 
-// onClientError called by the paho library when the server requests a disconnection (for example, as part of a
+// onServerDisconnect called by the paho library when the server requests a disconnection (for example, as part of a
 // clean server shutdown). We want to begin attempting to reconnect when this occurs (and pass a detectable error
 // to the user)
 func (e *errorHandler) onServerDisconnect(d *paho.Disconnect) {
-	e.handleError(&DisconnectError{err: fmt.Sprintf("server requested disconnect (reason: %d)", d.ReasonCode)})
+	e.handleError(&DisconnectError{ReasonCode: d.ReasonCode})
 	if e.userOnServerDisconnect != nil {
 		go e.userOnServerDisconnect(d)
 	}
@@ -80,11 +80,13 @@ func (e *errorHandler) handleError(err error) bool {
 	return false
 }
 
-// DisconnectError will be passed when the server requests disconnection (allows this error type to be detected)
-type DisconnectError struct{ err string }
+// DisconnectError reports a DISCONNECT received from the server.
+type DisconnectError struct {
+	ReasonCode byte // MQTT reason code from the DISCONNECT packet.
+}
 
 func (d *DisconnectError) Error() string {
-	return d.err
+	return fmt.Sprintf("server requested disconnect (reason: %d)", d.ReasonCode)
 }
 
 // ConnackError will be passed when the server denies connection in CONNACK packet
