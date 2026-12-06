@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/eclipse/paho.golang/autopaho/queue"
@@ -512,9 +513,11 @@ func (c *ConnectionManager) TerminateConnectionForTest() {
 func (c *ConnectionManager) AddOnPublishReceived(f func(PublishReceived) (bool, error)) func() {
 	// Removing a handler is a bit tricky because the connection may have dropped and been reestablished
 	// The current approach is to leave the handler in place but turn it into a no-op (this could be improved!)
-	isActive := true
+	// isActive is read on paho's routing goroutine, which does not hold c.mu, so it must be atomic.
+	var isActive atomic.Bool
+	isActive.Store(true)
 	fn := func(pr paho.PublishReceived) (bool, error) {
-		if !isActive {
+		if !isActive.Load() {
 			return false, nil
 		}
 		return f(PublishReceived{
@@ -535,7 +538,7 @@ func (c *ConnectionManager) AddOnPublishReceived(f func(PublishReceived) (bool, 
 		if removeFromClient != nil {
 			removeFromClient()
 		}
-		isActive = false
+		isActive.Store(false)
 	}
 }
 

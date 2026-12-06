@@ -514,6 +514,136 @@ func TestBasicPubSub(t *testing.T) {
 	}
 }
 
+// TestAddOnPublishReceivedRemoveWhileRouting removes a callback (added with AddOnPublishReceived) while paho is
+// routing a PUBLISH to it. paho copies the handler slice before calling the handlers, so the removed callback may
+// still be invoked; it must then be a no-op, and the removal must not race with the call (run with -race).
+func TestAddOnPublishReceivedRemoveWhileRouting(t *testing.T) {
+	t.Parallel()
+	// synctest keeps the sleep below from adding real time to the test run.
+	synctest.Test(t, func(t *testing.T) {
+		server, _ := url.Parse(dummyURL)
+		// Loggers are deliberately not set: logging to t would synchronise the goroutines and could hide the race.
+		ts := testserver.New(paholog.NOOPLogger{})
+
+		type tsConnUpMsg struct {
+			cancelFn func()        // Function to cancel test server context
+			done     chan struct{} // Will be closed when the test server has disconnected (and shutdown)
+		}
+		tsConnUpChan := make(chan tsConnUpMsg) // Message will be sent when test server connection is up
+		pahoConnUpChan := make(chan struct{})  // When autopaho reports connection is up write to channel will occur
+
+		routingStarted := make(chan struct{}) // Closed when the first handler has been called (handler slice is copied)
+		var routingOnce sync.Once
+
+		atCount := 0
+		config := ClientConfig{
+			ServerUrls:       []*url.URL{server},
+			KeepAlive:        60,
+			ReconnectBackoff: NewConstantBackoff(time.Millisecond), // Retry connection very quickly!
+			ConnectTimeout:   shortDelay,                           // Connection should come up very quickly
+			AttemptConnection: func(ctx context.Context, _ ClientConfig, _ *url.URL) (net.Conn, error) {
+				atCount += 1
+				if atCount > 1 { // force failure if a reconnection is attempted (the connection should not drop in this test)
+					return nil, errors.New("connection attempt failed")
+				}
+				ctx, cancel := context.WithCancel(ctx)
+				conn, done, err := ts.Connect(ctx)
+				if err == nil {
+					tsConnUpChan <- tsConnUpMsg{cancelFn: cancel, done: done}
+				} else {
+					cancel()
+				}
+				return conn, err
+			},
+			OnConnectionUp: func(*ConnectionManager, *paho.Connack) { pahoConnUpChan <- struct{}{} },
+			ClientConfig: paho.ClientConfig{
+				ClientID: "test",
+				OnPublishReceived: []func(paho.PublishReceived) (bool, error){
+					// Runs before the callbacks added below. It signals that routing has begun and then sleeps (rather than
+					// waiting on a channel) so that nothing orders the removal before the next handler is called. In
+					// the synctest bubble the sleep ends only after the test goroutine has removed the callback and blocked.
+					func(pr paho.PublishReceived) (bool, error) {
+						routingOnce.Do(func() {
+							close(routingStarted)
+							time.Sleep(shortDelay / 5)
+						})
+						return false, nil
+					}},
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), longerDelay)
+		defer cancel()
+		cm, err := NewConnection(ctx, config)
+		if err != nil {
+			t.Fatalf("expected NewConnection success: %s", err)
+		}
+
+		var initialConnUpMsg tsConnUpMsg
+		select {
+		case initialConnUpMsg = <-tsConnUpChan:
+		case <-time.After(shortDelay):
+			t.Fatal("timeout awaiting initial connection request")
+		}
+		select {
+		case <-pahoConnUpChan:
+		case <-time.After(shortDelay):
+			t.Fatal("timeout awaiting connection up")
+		}
+
+		removedCalled := make(chan struct{}, 1)
+		remove := cm.AddOnPublishReceived(func(PublishReceived) (bool, error) {
+			removedCalled <- struct{}{}
+			return true, nil
+		})
+		routed := make(chan struct{}) // Closed once all handlers have been called for the message
+		cm.AddOnPublishReceived(func(PublishReceived) (bool, error) {
+			close(routed)
+			return true, nil
+		})
+
+		const topic = "test/remove"
+		if _, err = cm.Subscribe(ctx, &paho.Subscribe{
+			Subscriptions: []paho.SubscribeOptions{{Topic: topic, QoS: 0}},
+		}); err != nil {
+			t.Fatalf("subscribe failed: %s", err)
+		}
+		if _, err = cm.Publish(ctx, &paho.Publish{QoS: 0, Topic: topic, Payload: []byte("x")}); err != nil {
+			t.Fatalf("publish failed: %s", err)
+		}
+
+		select {
+		case <-routingStarted:
+		case <-time.After(shortDelay):
+			t.Fatal("timeout awaiting message routing")
+		}
+		remove() // the handler list has already been copied, so the removed callback will still be invoked by paho
+
+		select {
+		case <-routed:
+		case <-time.After(shortDelay):
+			t.Fatal("timeout awaiting handlers")
+		}
+		select {
+		case <-removedCalled:
+			t.Error("removed callback was called")
+		default:
+		}
+
+		cancel()
+		select {
+		case <-cm.Done():
+		case <-time.After(shortDelay):
+			t.Fatal("timeout awaiting connection manager shutdown")
+		}
+		select {
+		case <-initialConnUpMsg.done:
+		case <-time.After(shortDelay):
+			t.Fatal("test server did not shut down in a timely manner")
+		}
+	})
+}
+
 func TestAuthenticate(t *testing.T) {
 	t.Parallel()
 	server, _ := url.Parse(dummyURL)
