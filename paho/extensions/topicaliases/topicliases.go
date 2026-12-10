@@ -23,20 +23,18 @@ import (
 
 type TAHandler struct {
 	sync.Mutex
-	aliasMax uint16
-	aliases  []string
+	aliases []string // Note that index zero is unused (MQTT-3.3.2-8).
 }
 
 func NewTAHandler(max uint16) *TAHandler {
 	return &TAHandler{
-		aliasMax: max + 1,
-		aliases:  make([]string, max+1),
+		aliases: make([]string, int(max)+1),
 	}
 }
 
 // GetTopic will return the topic for a given alias number
 func (t *TAHandler) GetTopic(a uint16) string {
-	if a > t.aliasMax {
+	if a == 0 || int(a) >= len(t.aliases) {
 		return ""
 	}
 	t.Lock()
@@ -47,6 +45,13 @@ func (t *TAHandler) GetTopic(a uint16) string {
 
 // GetAlias will return the alias for a given topic string
 func (t *TAHandler) GetAlias(topic string) uint16 {
+	t.Lock()
+	defer t.Unlock()
+	return t.getAliasLocked(topic)
+}
+
+// getAliasLocked will return the alias for a given topic string - caller must hold t.Mutex
+func (t *TAHandler) getAliasLocked(topic string) uint16 {
 	for i, s := range t.aliases {
 		if s == topic {
 			return uint16(i)
@@ -60,11 +65,16 @@ func (t *TAHandler) GetAlias(topic string) uint16 {
 func (t *TAHandler) SetAlias(topic string) uint16 {
 	t.Lock()
 	defer t.Unlock()
+	return t.setAliasLocked(topic)
+}
 
-	for i := uint16(1); i <= t.aliasMax; i++ {
+// setAliasLocked will request an alias number for a given string - caller must hold t.Mutex
+// returns alias, or 0 if no alias available
+func (t *TAHandler) setAliasLocked(topic string) uint16 {
+	for i := 1; i < len(t.aliases); i++ {
 		if t.aliases[i] == "" {
 			t.aliases[i] = topic
-			return i
+			return uint16(i)
 		}
 	}
 
@@ -73,6 +83,9 @@ func (t *TAHandler) SetAlias(topic string) uint16 {
 
 // ResetAlias reassigns a given alias number for a new topic
 func (t *TAHandler) ResetAlias(topic string, a uint16) {
+	if a == 0 || int(a) >= len(t.aliases) {
+		return
+	}
 	t.Lock()
 	defer t.Unlock()
 
@@ -92,31 +105,33 @@ func (t *TAHandler) ResetAll() {
 // PublishHook is designed to be given to an MQTT client and will be executed
 // before a publish is sent allowing it to modify the Properties of the packet.
 // In this case it allows the Topic Alias Handler to automatically replace topic
-// names with alias numbers
+// names with alias numbers. Callers must ensure that a publish establishing
+// an alias reaches the broker before sending publishes that rely on it.
 func (t *TAHandler) PublishHook(p *paho.Publish) {
-	// p.Topic is always not "" as the default publish checks before calling hooks
+	if p.Topic == "" {
+		return // An alias-only publish uses an existing mapping.
+	}
 	if p.Properties != nil && p.Properties.TopicAlias != nil {
 		// topic string is not empty and topic alias is set, reset the alias value.
 		t.ResetAlias(p.Topic, *p.Properties.TopicAlias)
 		return
 	}
 
-	// we already have an alias, set it and unset the topic
-	if a := t.GetAlias(p.Topic); a != 0 {
-		if p.Properties == nil {
-			p.Properties = &paho.PublishProperties{}
-		}
-		p.Properties.TopicAlias = paho.Uint16(a)
-		p.Topic = ""
-		return
-	}
+	t.Lock()
+	defer t.Unlock()
 
-	// we don't have an alias, try and get one
-	if a := t.SetAlias(p.Topic); a != 0 {
-		if p.Properties == nil {
-			p.Properties = &paho.PublishProperties{}
+	a := t.getAliasLocked(p.Topic)
+	if a != 0 {
+		p.Topic = "" // existing alias so we send empty topic
+	} else {
+		// we don't have an alias, try and get one
+		a = t.setAliasLocked(p.Topic)
+		if a == 0 {
+			return
 		}
-		p.Properties.TopicAlias = paho.Uint16(a)
-		return
 	}
+	if p.Properties == nil {
+		p.Properties = &paho.PublishProperties{}
+	}
+	p.Properties.TopicAlias = paho.Uint16(a)
 }
