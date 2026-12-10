@@ -87,9 +87,18 @@ type ClientConfig struct {
 	// To fix, use packets.NewThreadSafeConn wrapper or extend the custom net.Conn struct with sync.Locker.
 	AttemptConnection func(context.Context, ClientConfig, *url.URL) (net.Conn, error)
 
-	OnConnectionUp   func(*ConnectionManager, *paho.Connack) // Called when a connection is made (including reconnection). Connection Manager passed to simplify subscriptions. Supplied function must not block.
-	OnConnectionDown func() bool                             // Only called after the connection that resulted in OnConnectionUp is dropped. Returning false will cause autopaho to cease attempting to connect. Supplied function must not block.
-	OnConnectError   func(error)                             // Called (within a goroutine) whenever a connection attempt fails. Will wrap autopaho.ConnackError on server deny.
+	OnConnectionUp func(*ConnectionManager, *paho.Connack) // Called when a connection is made (including reconnection). Connection Manager passed to simplify subscriptions. Supplied function must not block.
+
+	OnConnectionDown func() bool // Only called after the connection that resulted in OnConnectionUp is dropped. Returning false will cause autopaho to cease attempting to connect. Supplied function must not block.
+
+	// OnConnectionDownWithError, when set, replaces OnConnectionDown. It runs before reconnecting after an established
+	// connection drops and must not block.
+	// It receives the first error AutoPaho observes for that loss. A server DISCONNECT is reported as a
+	// *DisconnectError if it arrives before any competing error.
+	// Return true to reconnect or false to stop the connection manager.
+	OnConnectionDownWithError func(error) bool
+
+	OnConnectError func(error) // Called (within a goroutine) whenever a connection attempt fails. Will wrap autopaho.ConnackError on server deny.
 
 	Debug      log.Logger // By default set to NOOPLogger{},set to a logger for debugging info
 	Errors     log.Logger // By default set to NOOPLogger{},set to a logger for errors
@@ -364,8 +373,14 @@ func NewConnection(ctx context.Context, cfg ClientConfig) (*ConnectionManager, e
 			c.connUp = make(chan struct{})
 			c.mu.Unlock()
 
-			if cfg.OnConnectionDown != nil && !cfg.OnConnectionDown() {
-				cfg.Debug.Printf("mainLoop: connection to server lost (%s); OnConnectionDown aborts reconnect\n", err)
+			reconnect := true
+			if cfg.OnConnectionDownWithError != nil {
+				reconnect = cfg.OnConnectionDownWithError(err)
+			} else if cfg.OnConnectionDown != nil {
+				reconnect = cfg.OnConnectionDown()
+			}
+			if !reconnect {
+				cfg.Debug.Printf("mainLoop: connection to server lost (%s); reconnect declined\n", err)
 				break mainLoop
 			}
 			cfg.Debug.Printf("mainLoop: connection to server lost (%s); will reconnect\n", err)
