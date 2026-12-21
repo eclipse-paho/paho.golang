@@ -514,8 +514,26 @@ func (c *Client) incoming(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
-			recv, err := packets.ReadPacket(c.config.Conn)
+			recv, err := packets.ReadPacketN(c.config.Conn, c.clientProps.MaximumPacketSize)
 			if err != nil {
+				if errors.Is(err, packets.ErrPacketTooLarge) {
+					// MQTT 5.0 section 3.1.2.11.4: the Client uses DISCONNECT with Reason Code 0x95 (Packet too
+					// large). Disconnect waits for incoming to finish, so let it run separately.
+					go func() {
+						ctx, cancel := context.WithTimeout(ctx, c.config.PacketTimeout)
+						defer cancel()
+						d := &Disconnect{
+							ReasonCode: packets.DisconnectPacketTooLarge,
+							Properties: &DisconnectProperties{ReasonString: err.Error()},
+						}
+						reportedErr := err
+						if sendErr := c.disconnect(ctx, d); sendErr != nil {
+							reportedErr = errors.Join(err, fmt.Errorf("sending packet too large disconnect: %w", sendErr))
+						}
+						c.config.OnClientError(reportedErr)
+					}()
+					return
+				}
 				c.reportError(err)
 				return
 			}
@@ -1039,7 +1057,7 @@ func (c *Client) publishQoS12(ctx context.Context, pb *packets.Publish, o Publis
 }
 
 func (c *Client) expectConnack(packet chan<- *packets.Connack, errs chan<- error) {
-	recv, err := packets.ReadPacket(c.config.Conn)
+	recv, err := packets.ReadPacketN(c.config.Conn, c.clientProps.MaximumPacketSize)
 	if err != nil {
 		errs <- err
 		return

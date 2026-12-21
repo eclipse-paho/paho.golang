@@ -30,6 +30,10 @@ import (
 // are returned unchanged and are not classified as encoding failures.
 var ErrEncoding = errors.New("packet encoding failed")
 
+// ErrPacketTooLarge is returned by ReadPacketN when the size of the packet
+// being read exceeds the maximum packet size passed to it.
+var ErrPacketTooLarge = errors.New("packet exceeds maximum packet size")
+
 // PacketType is a type alias to byte representing the different
 // MQTT control packet types
 // type PacketType byte
@@ -249,6 +253,17 @@ func NewControlPacket(t byte) *ControlPacket {
 // ReadPacket reads a control packet from a io.Reader and returns a completed
 // struct with the appropriate data
 func ReadPacket(r io.Reader) (*ControlPacket, error) {
+	return ReadPacketN(r, 0)
+}
+
+// ReadPacketN reads a control packet from a io.Reader, like ReadPacket, but
+// rejects packets whose total size (fixed header included) exceeds maxSize.
+// A maxSize of 0 means there is no limit.
+// The size is checked as soon as the fixed header has been read, so no memory
+// is allocated for the rest of an oversize packet. In that case the returned
+// error wraps ErrPacketTooLarge and the remainder of the packet is left unread,
+// so the reader should not be used to read further packets.
+func ReadPacketN(r io.Reader, maxSize uint32) (*ControlPacket, error) {
 	t := [1]byte{}
 	_, err := io.ReadFull(r, t[:])
 	if err != nil {
@@ -314,9 +329,15 @@ func ReadPacket(r io.Reader) (*ControlPacket, error) {
 	if err != nil {
 		return nil, err
 	}
+	headerLen := 1 + vbi.Len() // decodeVBI consumes vbi
 	cp.remainingLength, err = decodeVBI(vbi)
 	if err != nil {
 		return nil, err
+	}
+	if maxSize > 0 {
+		if size := uint64(headerLen) + uint64(cp.remainingLength); size > uint64(maxSize) {
+			return nil, fmt.Errorf("%w: packet type %d is %d bytes, maximum is %d", ErrPacketTooLarge, pt, size, maxSize)
+		}
 	}
 
 	b := make([]byte, cp.remainingLength)
