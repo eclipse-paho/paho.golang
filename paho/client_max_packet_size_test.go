@@ -191,3 +191,55 @@ func TestClientMaximumPacketSizeDisconnectFitsServerLimit(t *testing.T) {
 		}
 	})
 }
+
+// TestClientMaximumPacketSizeConnack checks that a CONNACK larger than the client's Maximum Packet Size makes Connect
+// fail with ErrPacketTooLarge, and that the client sends DISCONNECT with reason code 0x95 before closing.
+func TestClientMaximumPacketSizeConnack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientConn, brokerConn := net.Pipe()
+		broker := packets.NewThreadSafeConn(brokerConn)
+		received := make(chan *packets.ControlPacket, 4)
+		brokerDone := make(chan struct{})
+		go func() {
+			defer close(brokerDone)
+			defer close(received)
+			for {
+				p, err := packets.ReadPacket(broker)
+				if err != nil {
+					return
+				}
+				if p.Type == packets.CONNECT {
+					// The client stops reading after the fixed header, so write the CONNACK separately.
+					go func() {
+						ca := &packets.Connack{Properties: &packets.Properties{ReasonString: strings.Repeat("x", 100)}}
+						_, _ = ca.WriteTo(broker)
+					}()
+					continue
+				}
+				received <- p
+			}
+		}()
+
+		c := NewClient(ClientConfig{
+			Conn:          packets.NewThreadSafeConn(clientConn),
+			OnClientError: func(error) {},
+		})
+		_, err := c.Connect(context.Background(), &Connect{
+			ClientID:   "maxpacketsize",
+			Properties: &ConnectProperties{MaximumPacketSize: Uint32(64)},
+		})
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, packets.ErrPacketTooLarge), "unexpected error: %v", err)
+
+		select {
+		case p, ok := <-received:
+			require.True(t, ok, "connection closed without DISCONNECT")
+			require.Equal(t, packets.DISCONNECT, p.Type)
+			assert.Equal(t, byte(packets.DisconnectPacketTooLarge), p.Content.(*packets.Disconnect).ReasonCode)
+		case <-time.After(time.Second):
+			t.Fatal("client did not send DISCONNECT")
+		}
+		_ = broker.Close()
+		<-brokerDone
+	})
+}

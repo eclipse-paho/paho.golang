@@ -311,6 +311,20 @@ func (c *Client) Connect(ctx context.Context, cp *Connect) (*Connack, error) {
 		return nil, ctxErr
 	case err := <-caPacketErr:
 		c.debug.Println(err)
+		if errors.Is(err, packets.ErrPacketTooLarge) {
+			// MQTT 5.0 section 4.13.1: send DISCONNECT with Reason Code 0x95 (Packet too large) before closing.
+			// This is best effort. The wait is bounded by connCtx, and cleanup closes the connection, which ends a
+			// blocked write.
+			written := make(chan struct{})
+			go func() {
+				defer close(written)
+				_, _ = (&packets.Disconnect{ReasonCode: packets.DisconnectPacketTooLarge}).WriteTo(c.config.Conn)
+			}()
+			select {
+			case <-written:
+			case <-connCtx.Done():
+			}
+		}
 		cleanup()
 		return nil, err
 	case caPacket = <-caPacketCh:
