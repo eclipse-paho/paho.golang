@@ -311,6 +311,20 @@ func (c *Client) Connect(ctx context.Context, cp *Connect) (*Connack, error) {
 		return nil, ctxErr
 	case err := <-caPacketErr:
 		c.debug.Println(err)
+		if errors.Is(err, packets.ErrPacketTooLarge) {
+			// MQTT 5.0 section 4.13.1: send DISCONNECT with Reason Code 0x95 (Packet too large) before closing.
+			// This is best effort. The wait is bounded by connCtx, and cleanup closes the connection, which ends a
+			// blocked write.
+			written := make(chan struct{})
+			go func() {
+				defer close(written)
+				_, _ = (&packets.Disconnect{ReasonCode: packets.DisconnectPacketTooLarge}).WriteTo(c.config.Conn)
+			}()
+			select {
+			case <-written:
+			case <-connCtx.Done():
+			}
+		}
 		cleanup()
 		return nil, err
 	case caPacket = <-caPacketCh:
@@ -514,8 +528,25 @@ func (c *Client) incoming(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
-			recv, err := packets.ReadPacket(c.config.Conn)
+			recv, err := packets.ReadPacketN(c.config.Conn, c.clientProps.MaximumPacketSize)
 			if err != nil {
+				if errors.Is(err, packets.ErrPacketTooLarge) {
+					// MQTT 5.0 section 3.1.2.11.4: the Client uses DISCONNECT with Reason Code 0x95 (Packet too
+					// large). Disconnect waits for incoming to finish, so let it run separately.
+					// No Reason String is sent: it could make the DISCONNECT larger than the server's Maximum
+					// Packet Size, and OnClientError already reports the details.
+					go func() {
+						ctx, cancel := context.WithTimeout(ctx, c.config.PacketTimeout)
+						defer cancel()
+						d := &Disconnect{ReasonCode: packets.DisconnectPacketTooLarge}
+						reportedErr := err
+						if sendErr := c.disconnect(ctx, d); sendErr != nil {
+							reportedErr = errors.Join(err, fmt.Errorf("sending packet too large disconnect: %w", sendErr))
+						}
+						c.config.OnClientError(reportedErr)
+					}()
+					return
+				}
 				c.reportError(err)
 				return
 			}
@@ -1039,7 +1070,7 @@ func (c *Client) publishQoS12(ctx context.Context, pb *packets.Publish, o Publis
 }
 
 func (c *Client) expectConnack(packet chan<- *packets.Connack, errs chan<- error) {
-	recv, err := packets.ReadPacket(c.config.Conn)
+	recv, err := packets.ReadPacketN(c.config.Conn, c.clientProps.MaximumPacketSize)
 	if err != nil {
 		errs <- err
 		return

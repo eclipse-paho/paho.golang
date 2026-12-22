@@ -251,6 +251,32 @@ func TestReadPacketConnect(t *testing.T) {
 	assert.Equal(t, uint32(30), *c.Content.(*Connect).Properties.SessionExpiryInterval)
 }
 
+func TestReadPacketNMaximumPacketSize(t *testing.T) {
+	var buf bytes.Buffer
+	_, err := (&Publish{Topic: "test/topic", Payload: []byte("payload"), Properties: &Properties{}}).WriteTo(&buf)
+	require.NoError(t, err)
+	encoded := buf.Bytes()
+	size := uint32(len(encoded))
+
+	for _, maxSize := range []uint32{0, size, size + 1} {
+		p, err := ReadPacketN(bytes.NewReader(encoded), maxSize)
+		require.NoError(t, err, "maxSize %d", maxSize)
+		assert.Equal(t, "test/topic", p.Content.(*Publish).Topic)
+	}
+
+	r := bytes.NewReader(encoded)
+	_, err = ReadPacketN(r, size-1)
+	require.ErrorIs(t, err, ErrPacketTooLarge)
+	assert.Equal(t, len(encoded)-2, r.Len(), "only the fixed header should be read from an oversize packet")
+}
+
+func TestReadPacketNRejectsBeforeReadingBody(t *testing.T) {
+	// A PUBLISH header claiming the largest possible remaining length, with no body.
+	header := []byte{PUBLISH << 4, 0xFF, 0xFF, 0xFF, 0x7F}
+	_, err := ReadPacketN(bytes.NewReader(header), 1024)
+	require.ErrorIs(t, err, ErrPacketTooLarge)
+}
+
 func TestReadStringWriteString(t *testing.T) {
 	var b bytes.Buffer
 	const test1 = "Test string 世界" // include unicode
