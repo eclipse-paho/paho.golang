@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -442,6 +443,91 @@ func TestReconnect(t *testing.T) {
 		}
 		if connectionDownCalls != 1 {
 			t.Fatalf("got %d reconnect decisions, want one for the dropped connection", connectionDownCalls)
+		}
+	})
+}
+
+// TestReconnectBackoffShortLivedConnection confirms that a connection which drops before ReconnectBackoffResetAfter
+// counts as a failed attempt (so the backoff grows), and that a connection which stays up resets the backoff.
+func TestReconnectBackoffShortLivedConnection(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		server, _ := url.Parse(dummyURL)
+		ts := testserver.New(paholog.NewTestLogger(t, "testServer:"))
+
+		tsConnUp := make(chan func(), 1) // receives a function that drops the test server connection and awaits its shutdown
+		pahoConnUp := make(chan struct{}, 1)
+		var attempts []int
+		var prevDone chan struct{} // closed when the previous test server connection has shut down
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cm, err := NewConnection(ctx, ClientConfig{
+			ServerUrls: []*url.URL{server},
+			KeepAlive:  60,
+			ReconnectBackoff: func(attempt int) time.Duration {
+				attempts = append(attempts, attempt)
+				return time.Millisecond
+			},
+			ReconnectBackoffResetAfter: time.Minute,
+			ConnectTimeout:             shortDelay,
+			AttemptConnection: func(ctx context.Context, _ ClientConfig, _ *url.URL) (net.Conn, error) {
+				if prevDone != nil {
+					<-prevDone // the test server only accepts one connection at a time
+				}
+				ctx, cancel := context.WithCancel(ctx)
+				conn, done, err := ts.Connect(ctx)
+				if err != nil {
+					cancel()
+					return nil, err
+				}
+				prevDone = done
+				tsConnUp <- func() {
+					cancel()
+					<-done
+				}
+				return conn, nil
+			},
+			OnConnectionUp: func(*ConnectionManager, *paho.Connack) { pahoConnUp <- struct{}{} },
+			ClientConfig:   paho.ClientConfig{ClientID: "test"},
+		})
+		if err != nil {
+			t.Fatalf("expected NewConnection success: %s", err)
+		}
+
+		// awaitUp waits for the next connection and returns the function that drops it
+		awaitUp := func() func() {
+			t.Helper()
+			var drop func()
+			select {
+			case drop = <-tsConnUp:
+			case <-time.After(shortDelay):
+				t.Fatal("timeout awaiting connection request")
+			}
+			select {
+			case <-pahoConnUp:
+			case <-time.After(shortDelay):
+				t.Fatal("timeout awaiting connection up")
+			}
+			return drop
+		}
+
+		awaitUp()() // drop immediately: counts as a failed attempt
+		drop := awaitUp()
+		time.Sleep(2 * time.Minute) // stay up longer than ReconnectBackoffResetAfter
+		drop()
+		drop = awaitUp()
+
+		cancel()
+		drop()
+		select {
+		case <-cm.Done():
+		case <-time.After(shortDelay):
+			t.Fatal("timeout awaiting connection manager shutdown")
+		}
+
+		if want := []int{0, 1, 0}; !slices.Equal(attempts, want) {
+			t.Fatalf("got backoff attempts %v, want %v", attempts, want)
 		}
 	})
 }

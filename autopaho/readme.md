@@ -124,6 +124,11 @@ cfg.OnConnectionDownWithError = func(err error) bool {
 The callback receives the first error AutoPaho observes. When configured, this callback takes precedence over 
 `OnConnectionDown`. It runs before the next connection attempt and must return promptly.
 
+A connection that drops within `ReconnectBackoffResetAfter` (default 10s) of coming up counts as a failed attempt, so
+`ReconnectBackoff` applies before the next connection and grows with each quick drop. This prevents a tight reconnect
+loop when the server accepts and then immediately drops the connection (e.g. two clients using the same client ID).
+Each such drop is logged to `Errors`. Set `ReconnectBackoffResetAfter` to a negative value to reconnect without delay.
+
 ## QOS 1 & 2
 
 QOS 1 & 2 provide assurances that messages will be delivered. To implement this a [session state](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901230)

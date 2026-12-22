@@ -113,6 +113,8 @@ func TestQueuedMessages(t *testing.T) {
 			ReconnectBackoff: NewConstantBackoff(500 * time.Millisecond), // Retry connection very quickly!
 			ConnectTimeout:   shortDelay,                                 // Connection should come up very quickly
 			Queue:            q,
+			// The test server drops the connection every 20 messages; reconnect immediately after each drop
+			ReconnectBackoffResetAfter: -1,
 			AttemptConnection: func(ctx context.Context, _ ClientConfig, _ *url.URL) (net.Conn, error) {
 				if !allowConnection.Load() {
 					return nil, fmt.Errorf("some random error")
