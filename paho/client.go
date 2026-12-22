@@ -519,13 +519,12 @@ func (c *Client) incoming(ctx context.Context) {
 				if errors.Is(err, packets.ErrPacketTooLarge) {
 					// MQTT 5.0 section 3.1.2.11.4: the Client uses DISCONNECT with Reason Code 0x95 (Packet too
 					// large). Disconnect waits for incoming to finish, so let it run separately.
+					// No Reason String is sent: it could make the DISCONNECT larger than the server's Maximum
+					// Packet Size, and OnClientError already reports the details.
 					go func() {
 						ctx, cancel := context.WithTimeout(ctx, c.config.PacketTimeout)
 						defer cancel()
-						d := &Disconnect{
-							ReasonCode: packets.DisconnectPacketTooLarge,
-							Properties: &DisconnectProperties{ReasonString: err.Error()},
-						}
+						d := &Disconnect{ReasonCode: packets.DisconnectPacketTooLarge}
 						reportedErr := err
 						if sendErr := c.disconnect(ctx, d); sendErr != nil {
 							reportedErr = errors.Join(err, fmt.Errorf("sending packet too large disconnect: %w", sendErr))

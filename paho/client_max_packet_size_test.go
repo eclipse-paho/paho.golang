@@ -22,6 +22,7 @@
 package paho
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -120,5 +121,73 @@ func TestClientMaximumPacketSize(t *testing.T) {
 		}
 		synctest.Wait()
 		assert.Empty(t, delivered, "oversize PUBLISH reached an application callback")
+	})
+}
+
+// TestClientMaximumPacketSizeDisconnectFitsServerLimit checks that the 0x95 DISCONNECT the client sends is not larger
+// than the Maximum Packet Size the server gave in CONNACK.
+func TestClientMaximumPacketSizeDisconnectFitsServerLimit(t *testing.T) {
+	const serverMaximumPacketSize = 16
+	synctest.Test(t, func(t *testing.T) {
+		clientConn, brokerConn := net.Pipe()
+		broker := packets.NewThreadSafeConn(brokerConn)
+		received := make(chan *packets.ControlPacket, 4)
+		brokerDone := make(chan struct{})
+		go func() {
+			defer close(brokerDone)
+			defer close(received)
+			for {
+				p, err := packets.ReadPacket(broker)
+				if err != nil {
+					return
+				}
+				if p.Type == packets.CONNECT {
+					ca := &packets.Connack{Properties: &packets.Properties{MaximumPacketSize: Uint32(serverMaximumPacketSize)}}
+					if _, err := ca.WriteTo(broker); err != nil {
+						return
+					}
+					continue
+				}
+				received <- p
+			}
+		}()
+
+		c := NewClient(ClientConfig{
+			Conn:          packets.NewThreadSafeConn(clientConn),
+			OnClientError: func(error) {},
+		})
+		_, err := c.Connect(context.Background(), &Connect{
+			ClientID:   "maxpacketsize",
+			Properties: &ConnectProperties{MaximumPacketSize: Uint32(64)},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			c.close()
+			_ = broker.Close()
+			<-brokerDone
+		})
+
+		go func() {
+			big := &packets.Publish{Topic: "big", Payload: []byte(strings.Repeat("x", 100)), Properties: &packets.Properties{}}
+			_, _ = big.WriteTo(broker)
+		}()
+
+		select {
+		case p := <-received:
+			require.NotNil(t, p, "connection closed before DISCONNECT")
+			require.Equal(t, packets.DISCONNECT, p.Type)
+			assert.Equal(t, byte(packets.DisconnectPacketTooLarge), p.Content.(*packets.Disconnect).ReasonCode)
+			var buf bytes.Buffer
+			n, err := p.WriteTo(&buf)
+			require.NoError(t, err)
+			assert.LessOrEqual(t, n, int64(serverMaximumPacketSize), "DISCONNECT is larger than the server's Maximum Packet Size")
+		case <-time.After(time.Second):
+			t.Fatal("client did not send DISCONNECT")
+		}
+		select {
+		case <-c.Done():
+		case <-time.After(time.Second):
+			t.Fatal("client did not shut down")
+		}
 	})
 }
