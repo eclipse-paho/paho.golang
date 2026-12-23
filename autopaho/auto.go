@@ -398,7 +398,8 @@ func NewConnection(ctx context.Context, cfg ClientConfig) (*ConnectionManager, e
 			cfg.Debug.Printf("mainLoop: connection to server lost (%s); will reconnect\n", err)
 
 			attempt = 0
-			if up := time.Since(connectedAt); up < cfg.ReconnectBackoffResetAfter {
+			// Use the time the loss was detected, so slow callbacks or client shutdown do not count as uptime
+			if up := max(eh.lostAt.Sub(connectedAt), 0); up < cfg.ReconnectBackoffResetAfter {
 				attempt = connAttempt + 1
 				cfg.Errors.Printf("connection to server lost after %s (%s); reconnecting with backoff attempt %d\n", up, err, attempt)
 			}

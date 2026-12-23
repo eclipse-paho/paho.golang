@@ -469,7 +469,7 @@ func TestReconnectBackoffShortLivedConnection(t *testing.T) {
 				attempts = append(attempts, attempt)
 				return time.Millisecond
 			},
-			ReconnectBackoffResetAfter: time.Minute,
+			ReconnectBackoffResetAfter: shortDelay / 4,
 			ConnectTimeout:             shortDelay,
 			AttemptConnection: func(ctx context.Context, _ ClientConfig, _ *url.URL) (net.Conn, error) {
 				if prevDone != nil {
@@ -489,7 +489,11 @@ func TestReconnectBackoffShortLivedConnection(t *testing.T) {
 				return conn, nil
 			},
 			OnConnectionUp: func(*ConnectionManager, *paho.Connack) { pahoConnUp <- struct{}{} },
-			ClientConfig:   paho.ClientConfig{ClientID: "test"},
+			OnConnectionDown: func() bool {
+				time.Sleep(shortDelay / 2) // longer than ReconnectBackoffResetAfter; must not count as uptime
+				return true
+			},
+			ClientConfig: paho.ClientConfig{ClientID: "test"},
 		})
 		if err != nil {
 			t.Fatalf("expected NewConnection success: %s", err)
@@ -509,6 +513,7 @@ func TestReconnectBackoffShortLivedConnection(t *testing.T) {
 			case <-time.After(shortDelay):
 				t.Fatal("timeout awaiting connection up")
 			}
+			synctest.Wait() // the manager must be waiting for an error or cancellation before the test triggers either
 			return drop
 		}
 
