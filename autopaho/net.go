@@ -39,17 +39,17 @@ import (
 // Network (establishing connection) functionality for AutoPaho
 
 // establishServerConnection - establishes a connection with the MQTT server retrying until successful or the
-// context is cancelled (in which case nil will be returned).
-func establishServerConnection(ctx context.Context, cfg ClientConfig, firstConnection bool) (*paho.Client, *paho.Connack) {
+// context is cancelled (in which case nil will be returned). attempt is passed to ReconnectBackoff before the first
+// try; the attempt that succeeded is returned.
+func establishServerConnection(ctx context.Context, cfg ClientConfig, firstConnection bool, attempt int) (*paho.Client, *paho.Connack, int) {
 	// Note: We do not touch b.cli in order to avoid adding thread safety issues.
 
-	var attempt int = 0
 	for {
 		// Delay before attempting connection
 		select {
 		case <-time.After(cfg.ReconnectBackoff(attempt)):
 		case <-ctx.Done():
-			return nil, nil
+			return nil, nil, attempt
 		}
 		for _, u := range cfg.ServerUrls {
 			var connack *paho.Connack
@@ -92,7 +92,7 @@ func establishServerConnection(ctx context.Context, cfg ClientConfig, firstConne
 					connack, err = cli.Connect(connectionCtx, cp) // will return an error if the connection is unsuccessful (checks the reason code)
 					if err == nil {                               // Successfully connected
 						cancelConnCtx()
-						return cli, connack
+						return cli, connack, attempt
 					}
 				}
 				cancelConnCtx()
@@ -100,7 +100,7 @@ func establishServerConnection(ctx context.Context, cfg ClientConfig, firstConne
 
 			// Possible failure was due to outer context being cancelled
 			if ctx.Err() != nil {
-				return nil, nil
+				return nil, nil, attempt
 			}
 			cfg.Debug.Printf("failed to connect to %s: %s", u.String(), err)
 

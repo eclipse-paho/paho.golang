@@ -18,6 +18,7 @@ package autopaho
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/eclipse/paho.golang/paho"
 	"github.com/eclipse/paho.golang/paho/log"
@@ -34,6 +35,7 @@ type errorHandler struct {
 
 	mu      sync.Mutex
 	errChan chan error // receives connection errors
+	lostAt  time.Time  // when the first error was seen; may be read after receiving from errChan
 
 	userOnClientError      func(error)            // User provided onClientError function
 	userOnServerDisconnect func(*paho.Disconnect) // User provided OnServerDisconnect function
@@ -71,6 +73,7 @@ func (e *errorHandler) handleError(err error) bool {
 	e.errChan = nil
 	e.mu.Unlock()
 	if errChan != nil {
+		e.lostAt = time.Now()
 		e.debug.Printf("handleError received error: %s", err)
 		errChan <- err
 		e.debug.Printf("handleError passed error on: %s", err)

@@ -77,6 +77,12 @@ type ClientConfig struct {
 	ConnectTimeout    time.Duration           // How long to wait for the connection process to complete (defaults to 10s)
 	WebSocketCfg      *WebSocketConfig        // Enables customisation of the websocket connection
 
+	// ReconnectBackoffResetAfter is how long a connection must stay up before ReconnectBackoff starts again at
+	// attempt 0. A connection that drops sooner counts as a failed attempt, so a server that accepts and then
+	// immediately drops the connection (e.g. Session taken over) does not cause a tight reconnect loop.
+	// Defaults to 10s; a negative value restarts at attempt 0 after every connection (the previous behaviour).
+	ReconnectBackoffResetAfter time.Duration
+
 	Queue queue.Queue // Used to queue up publish messages (if nil an error will be returned if publish could not be transmitted)
 
 	// Depreciated: Use ServerUrls instead (this will be used if ServerUrls is empty). Will be removed in a future release.
@@ -269,6 +275,9 @@ func NewConnection(ctx context.Context, cfg ClientConfig) (*ConnectionManager, e
 			cfg.ReconnectBackoff = NewConstantBackoff(cfg.ConnectRetryDelay)
 		}
 	}
+	if cfg.ReconnectBackoffResetAfter == 0 {
+		cfg.ReconnectBackoffResetAfter = 10 * time.Second
+	}
 	if cfg.ConnectTimeout == 0 {
 		cfg.ConnectTimeout = 10 * time.Second
 	}
@@ -297,6 +306,7 @@ func NewConnection(ctx context.Context, cfg ClientConfig) (*ConnectionManager, e
 	}
 	errChan := make(chan error, 1) // Will be sent one, and only one error per connection (buffered to prevent deadlock)
 	firstConnection := true        // Set to false after we have successfully connected
+	attempt := 0                   // ReconnectBackoff attempt for the next connection (kept while connections drop quickly)
 
 	go func() {
 		defer func() {
@@ -320,10 +330,11 @@ func NewConnection(ctx context.Context, cfg ClientConfig) (*ConnectionManager, e
 			cliCfg := cfg
 			cliCfg.OnClientError = eh.onClientError
 			cliCfg.OnServerDisconnect = eh.onServerDisconnect
-			cli, connAck := establishServerConnection(innerCtx, cliCfg, firstConnection)
+			cli, connAck, connAttempt := establishServerConnection(innerCtx, cliCfg, firstConnection, attempt)
 			if cli == nil {
 				break mainLoop // Only occurs when context is cancelled
 			}
+			connectedAt := time.Now()
 
 			c.mu.Lock()
 			c.cli = cli
@@ -385,6 +396,13 @@ func NewConnection(ctx context.Context, cfg ClientConfig) (*ConnectionManager, e
 				break mainLoop
 			}
 			cfg.Debug.Printf("mainLoop: connection to server lost (%s); will reconnect\n", err)
+
+			attempt = 0
+			// Use the time the loss was detected, so slow callbacks or client shutdown do not count as uptime
+			if up := max(eh.lostAt.Sub(connectedAt), 0); up < cfg.ReconnectBackoffResetAfter {
+				attempt = connAttempt + 1
+				cfg.Errors.Printf("connection to server lost after %s (%s); reconnecting with backoff attempt %d\n", up, err, attempt)
+			}
 		}
 		cfg.Debug.Println("mainLoop: connection manager has terminated")
 	}()
